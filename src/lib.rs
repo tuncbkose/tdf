@@ -27,6 +27,13 @@ pub struct ScaledResult {
 	scale_factor: f32
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LinkHighlightChange {
+	Next,
+	Previous,
+	Remove
+}
+
 #[must_use]
 pub fn scale_img_for_area(
 	(img_width, img_height): (f32, f32),

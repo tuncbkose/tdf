@@ -1,13 +1,11 @@
 use std::{collections::VecDeque, num::NonZeroUsize, path::Path, thread::sleep, time::Duration};
 
 use flume::{Receiver, SendError, Sender, TryRecvError};
-use mupdf::{
-	Colorspace, Document, Matrix, Page, Pixmap, Quad, TextPageFlags, text_page::SearchHitResponse
-};
+use mupdf::{Colorspace, Document, Matrix, Page, Pixmap, Quad, TextPageFlags, text_page::SearchHitResponse, Link};
 use ratatui::layout::Rect;
 
 use crate::{
-	FitOrFill, PrerenderLimit, ScaledResult, scale_img_for_area, skip::InterleavedAroundWithMax
+	FitOrFill, LinkHighlightChange, PrerenderLimit, ScaledResult, scale_img_for_area, skip::InterleavedAroundWithMax
 };
 
 const KITTY_MAX_W_OR_H: f32 = 10_000.0;
@@ -21,7 +19,8 @@ pub enum RenderNotif {
 	SwitchFitOrFill(FitOrFill),
 	Reload,
 	Invert,
-	Rotate
+	Rotate,
+	LinkHighlight(LinkHighlightChange)
 }
 
 #[derive(Debug)]
@@ -50,7 +49,8 @@ pub enum RotateDirection {
 pub struct PageInfo {
 	pub img_data: ImageData,
 	pub page_num: usize,
-	pub result_rects: Vec<HighlightRect>
+	pub result_rects: Vec<HighlightRect>,
+	pub link_infos: Vec<LinkInfo>
 }
 
 #[derive(Clone)]
@@ -63,7 +63,16 @@ pub struct ImageData {
 #[derive(Default)]
 struct PrevRender {
 	successful: bool,
-	num_search_found: Option<usize>
+	num_search_found: Option<usize>,
+	highlighted_link: Option<usize>
+}
+
+#[derive(Clone)]
+pub struct LinkInfo {
+	// Can contain multiple HighlightRects in case a link spans lines
+	pub(crate) rects: Vec<HighlightRect>,
+	uri: String,
+	pub(crate) is_selected: bool,
 }
 
 pub const MUPDF_BLACK: i32 = 0;
@@ -177,6 +186,7 @@ pub fn start_rendering(
 		let mut rendered = Vec::new();
 		fill_default::<PrevRender>(&mut rendered, n_pages.get());
 		let mut start_point = 0;
+		let mut link_highlight_change = None;
 
 		// This is kinda a weird way of doing this, but if we get a notification that the area
 		// changed, we want to start re-rending all of the pages, but we don't want to reload the
@@ -224,6 +234,10 @@ pub fn start_rendering(
 							},
 						RenderNotif::JumpToPage(page) => {
 							start_point = page;
+
+							// Don't retain highlights as pages change
+							rendered[page].highlighted_link = None;
+
 							continue 'render_pages;
 						}
 						RenderNotif::PageNeedsReRender(page) => {
@@ -267,6 +281,10 @@ pub fn start_rendering(
 							}
 							continue 'render_pages;
 						}
+						RenderNotif::LinkHighlight(change) => {
+							link_highlight_change = Some(change);
+							continue 'render_pages;
+						}
 					}
 				}};
 			}
@@ -299,15 +317,21 @@ pub fn start_rendering(
 				}
 			));
 
+			let change = link_highlight_change;
+			link_highlight_change = None;
 			// we go through each page
 			for page_num in page_iter {
 				let rendered = &mut rendered[page_num];
+				let is_start_point = page_num == start_point;
 
 				// we only want to continue if one of the following is met:
 				// 1. It failed to render last time (we want to retry)
 				// 2. The `contained_term` is set to Unknown, meaning that we need to at least
 				//    check if it contains the current term to see if it needs a re-render
-				if rendered.successful && rendered.num_search_found.is_some() {
+				// 3. The current page is changing the highlighted link
+				if rendered.successful
+					&& rendered.num_search_found.is_some()
+					&& !(is_start_point && change.is_some()){
 					continue;
 				}
 
@@ -331,7 +355,8 @@ pub fn start_rendering(
 					white,
 					fit_or_fill,
 					rotate,
-					(area_w, area_h)
+					(area_w, area_h),
+					if is_start_point { change } else { None }
 				) {
 					// If that fn returned Some, that means it needed to be re-rendered for some
 					// reason or another, so we're sending it here
@@ -347,6 +372,7 @@ pub fn start_rendering(
 
 						log::debug!("got pixmap for page {page_num} with WxH {w}x{h}");
 
+						rendered.highlighted_link = ctx.link_infos.iter().position(|link| link.is_selected);
 						rendered.num_search_found = Some(ctx.result_rects.len());
 						rendered.successful = true;
 
@@ -357,7 +383,8 @@ pub fn start_rendering(
 								cell_h: (ctx.surface_h / f32::from(col_h)) as u16
 							},
 							page_num,
-							result_rects: ctx.result_rects
+							result_rects: ctx.result_rects,
+							link_infos: ctx.link_infos,
 						})))?;
 					}
 					// And if we got an error, then obviously we need to propagate that
@@ -473,7 +500,8 @@ struct RenderedContext {
 	pixmap: Pixmap,
 	surface_w: f32,
 	surface_h: f32,
-	result_rects: Vec<HighlightRect>
+	result_rects: Vec<HighlightRect>,
+	link_infos: Vec<LinkInfo>,
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -486,7 +514,8 @@ fn render_single_page_to_ctx(
 	white: i32,
 	fit_or_fill: FitOrFill,
 	rotate: RotateDirection,
-	(area_w, area_h): (f32, f32)
+	(area_w, area_h): (f32, f32),
+	link_highlight_change: Option<LinkHighlightChange>,
 ) -> Result<RenderedContext, mupdf::error::Error> {
 	let result_rects = match prev_render.num_search_found {
 		None => search_page(page, search_term, 0)?,
@@ -555,11 +584,68 @@ fn render_single_page_to_ctx(
 		})
 		.collect::<Vec<_>>();
 
+	let links = page.links().map(|l| l.collect::<Vec<Link>>())?;
+	// group link rectangles that are broken across lines
+	let links_grouped = links
+		.into_iter()
+		.fold(Vec::<Vec<Link>>::new(), |mut acc, link| {
+			if let Some(group) = acc.last_mut() {
+				let prev_link = group.last().unwrap();
+				// todo fix
+				// the commented out lines ignores page margins
+				// but something like this is needed in case there are two separate links with the same uri
+				// across lines
+				let is_same = prev_link.uri == link.uri
+					&& prev_link.bounds.y1 == link.bounds.y0;
+					// && prev_link.bounds.x1 == bounds.x1
+					// && link.bounds.x0 == bounds.x0;
+				if is_same {
+					group.push(link);
+				} else {
+					acc.push(vec![link]);
+				}
+			} else {
+				acc.push(vec![link]);
+			}
+			acc
+		});
+	let highlighted_link = match (link_highlight_change, prev_render.highlighted_link) {
+		(None, prev) => prev,
+		(Some(LinkHighlightChange::Remove), _) => None,
+		(Some(LinkHighlightChange::Next), Some(prev)) => Some((prev + 1) % links_grouped.len()),
+		(Some(LinkHighlightChange::Previous), Some(prev)) => Some((prev + links_grouped.len() - 1) % links_grouped.len()),
+		// If no link is highlighted, start with the first one
+		// Could change this to start from the end if change == Previous
+		(Some(_), None) => Some(0),
+	};
+
+	let link_infos = links_grouped
+		.iter()
+		.enumerate()
+		.map(|(c, link_group)| LinkInfo {
+			rects: link_group
+				.iter()
+				.map(|link| {
+					let rect = link.bounds;
+					HighlightRect {
+						ul_x: (rect.x0 * scale_factor) as u32,
+						ul_y: (rect.y0 * scale_factor) as u32,
+						lr_x: (rect.x1 * scale_factor) as u32,
+						lr_y: (rect.y1 * scale_factor) as u32,
+					}
+				})
+				.collect(),
+			uri: link_group[0].uri.to_owned(),
+			is_selected: highlighted_link.is_some_and(|idx| idx == c),
+		})
+		.collect();
+
 	Ok(RenderedContext {
 		pixmap,
 		surface_w,
 		surface_h,
-		result_rects
+		result_rects,
+		link_infos,
 	})
 }
 
