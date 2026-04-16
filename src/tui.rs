@@ -1,7 +1,7 @@
 use std::{borrow::Cow, io::stdout, num::NonZeroUsize};
 
 use crossterm::{
-	event::{Event, KeyCode, KeyModifiers, MouseEventKind},
+	event::{Event, KeyCode, KeyModifiers, MouseEventKind, MouseButton},
 	execute,
 	terminal::{
 		BeginSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
@@ -39,6 +39,7 @@ pub struct Tui {
 	rendered: Vec<RenderedInfo>,
 	page_constraints: PageConstraints,
 	showing_help_msg: bool,
+	has_link_highlighted: bool,
 	is_kitty: bool,
 	zoom: Option<Zoom>
 }
@@ -174,7 +175,9 @@ pub struct RenderedInfo {
 	// we haven't checked this page yet
 	// Also this isn't the most efficient representation of this value, but it's accurate, so like
 	// whatever I guess
-	num_results: Option<usize>
+	num_results: Option<usize>,
+	curr_link: Option<usize>,
+	num_links: Option<usize>
 }
 
 #[derive(PartialEq)]
@@ -195,6 +198,7 @@ impl Tui {
 			rendered: vec![],
 			page_constraints: PageConstraints { max_wide, r_to_l },
 			showing_help_msg: false,
+			has_link_highlighted: false,
 			is_kitty,
 			zoom: None
 		}
@@ -619,7 +623,9 @@ impl Tui {
 		// number of pages, so the vec will already be cleared
 		self.rendered[page_num] = RenderedInfo {
 			img: Some(img),
-			num_results: Some(num_results)
+			num_results: Some(num_results),
+			curr_link: None,
+			num_links: None, // todo fix
 		};
 	}
 
@@ -873,8 +879,20 @@ impl Tui {
 					KeyCode::Left => self.change_page(PageChange::Prev, ChangeAmount::Single),
 					KeyCode::Up | KeyCode::PageUp =>
 						self.change_page(PageChange::Prev, ChangeAmount::WholeScreen),
-					KeyCode::Esc => match (self.showing_help_msg, &self.bottom_msg) {
-						(false, BottomMessage::Help) => Some(InputAction::QuitApp),
+					KeyCode::Tab => {
+						if key.modifiers.contains(KeyModifiers::SHIFT) {
+							todo!() // go to prev link (in page)
+						} else {
+							todo!() // go to next link (in page)
+						}
+					},
+					KeyCode::Esc => match (self.showing_help_msg, self.has_link_highlighted, &self.bottom_msg) {
+						(false, false, BottomMessage::Help) => Some(InputAction::QuitApp),
+						(false, true, _) => {
+							// Remove the highlighted link
+							todo!();
+							Some(InputAction::Redraw)
+						},
 						_ => {
 							// When we hit escape, we just want to pop off the current message and
 							// show the underlying one.
@@ -970,6 +988,10 @@ impl Tui {
 					MouseEventKind::ScrollDown => handle_scroll(Direction::Down),
 					MouseEventKind::ScrollLeft => handle_scroll(Direction::Left),
 					MouseEventKind::ScrollUp => handle_scroll(Direction::Up),
+					MouseEventKind::Down(button) if button == MouseButton::Left => {
+						self.show_error(RenderError::Converting(format!("{:?}", mouse)));
+						Some(InputAction::Redraw)
+					},
 					_ => None
 				}
 			}

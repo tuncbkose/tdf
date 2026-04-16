@@ -1,9 +1,7 @@
 use std::{collections::VecDeque, num::NonZeroUsize, path::Path, thread::sleep, time::Duration};
 
 use flume::{Receiver, SendError, Sender, TryRecvError};
-use mupdf::{
-	Colorspace, Document, Matrix, Page, Pixmap, Quad, TextPageFlags, text_page::SearchHitResponse
-};
+use mupdf::{Colorspace, Document, Matrix, Page, Pixmap, Quad, TextPageFlags, text_page::SearchHitResponse, Link};
 use ratatui::layout::Rect;
 
 use crate::{
@@ -50,7 +48,8 @@ pub enum RotateDirection {
 pub struct PageInfo {
 	pub img_data: ImageData,
 	pub page_num: usize,
-	pub result_rects: Vec<HighlightRect>
+	pub result_rects: Vec<HighlightRect>,
+	pub link_infos: Vec<LinkInfo>
 }
 
 #[derive(Clone)]
@@ -64,6 +63,13 @@ pub struct ImageData {
 struct PrevRender {
 	successful: bool,
 	num_search_found: Option<usize>
+}
+
+#[derive(Clone)]
+pub struct LinkInfo {
+	pub(crate) rect: HighlightRect,
+	uri: String,
+	pub(crate) is_selected: bool,
 }
 
 pub const MUPDF_BLACK: i32 = 0;
@@ -331,7 +337,8 @@ pub fn start_rendering(
 					white,
 					fit_or_fill,
 					rotate,
-					(area_w, area_h)
+					(area_w, area_h),
+					sender.clone()
 				) {
 					// If that fn returned Some, that means it needed to be re-rendered for some
 					// reason or another, so we're sending it here
@@ -357,7 +364,8 @@ pub fn start_rendering(
 								cell_h: (ctx.surface_h / f32::from(col_h)) as u16
 							},
 							page_num,
-							result_rects: ctx.result_rects
+							result_rects: ctx.result_rects,
+							link_infos: ctx.link_infos,
 						})))?;
 					}
 					// And if we got an error, then obviously we need to propagate that
@@ -473,7 +481,8 @@ struct RenderedContext {
 	pixmap: Pixmap,
 	surface_w: f32,
 	surface_h: f32,
-	result_rects: Vec<HighlightRect>
+	result_rects: Vec<HighlightRect>,
+	link_infos: Vec<LinkInfo>,
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -486,13 +495,16 @@ fn render_single_page_to_ctx(
 	white: i32,
 	fit_or_fill: FitOrFill,
 	rotate: RotateDirection,
-	(area_w, area_h): (f32, f32)
+	(area_w, area_h): (f32, f32),
+	sender: Sender<Result<RenderInfo, RenderError>>,
 ) -> Result<RenderedContext, mupdf::error::Error> {
 	let result_rects = match prev_render.num_search_found {
 		None => search_page(page, search_term, 0)?,
 		Some(0) => Vec::new(),
 		Some(count @ 1..) => search_page(page, search_term, count)?
 	};
+
+	let links = page.links().map(|l| l.collect::<Vec<Link>>())?;
 
 	// then, get the size of the page
 	let bounds = page.bounds()?;
@@ -555,11 +567,31 @@ fn render_single_page_to_ctx(
 		})
 		.collect::<Vec<_>>();
 
+	let link_infos = links
+		.into_iter()
+		.map(|link| {
+			let rect = link.bounds;
+			LinkInfo {
+				rect: HighlightRect {
+					ul_x: (rect.x0 * scale_factor) as u32,
+					ul_y: (rect.y0 * scale_factor) as u32,
+					lr_x: (rect.x1 * scale_factor) as u32,
+					lr_y: (rect.y1 * scale_factor) as u32,
+				},
+				uri: link.uri.to_owned(),
+				is_selected: false,
+			}
+		})
+		.collect::<Vec<_>>();
+
+	sender.send(Err(RenderError::Converting(format!("{:?}", link_infos.iter().map(|r| r.rect.ul_x).collect::<Vec<_>>())))).unwrap();
+
 	Ok(RenderedContext {
 		pixmap,
 		surface_w,
 		surface_h,
-		result_rects
+		result_rects,
+		link_infos,
 	})
 }
 
