@@ -23,6 +23,7 @@
             fontconfig
             clang
             libclang
+            gdb
           ];
           LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
 
