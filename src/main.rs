@@ -417,7 +417,8 @@ async fn enter_redraw_loop(
 						InputAction::SwitchRenderZoom(f_or_f) => {
 							to_renderer.send(RenderNotif::SwitchFitOrFill(f_or_f)).unwrap();
 						}
-						InputAction::HighlightLink(change) => to_renderer.send(RenderNotif::LinkHighlight(change))?
+						InputAction::HighlightLink(change) => to_renderer.send(RenderNotif::LinkHighlight(change))?,
+						InputAction::OpenLink => to_renderer.send(RenderNotif::OpenLink)?
 					}
 				}
 			},
@@ -435,6 +436,11 @@ async fn enter_redraw_loop(
 						RenderInfo::Reloaded => tui.set_msg(MessageSetting::Some(BottomMessage::Reloaded)),
 						RenderInfo::SearchResults { page_num, num_results } =>
 							tui.got_num_results_on_page(page_num, num_results),
+						RenderInfo::LinkToOpen(link) => {
+							if let Err(_) = open::that(link) {
+								tui.show_error(RenderError::Converting("change me".to_string()))
+							}
+						},
 					},
 					Err(e) => tui.show_error(e),
 				}

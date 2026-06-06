@@ -20,7 +20,8 @@ pub enum RenderNotif {
 	Reload,
 	Invert,
 	Rotate,
-	LinkHighlight(LinkHighlightChange)
+	LinkHighlight(LinkHighlightChange),
+	OpenLink
 }
 
 #[derive(Debug)]
@@ -34,7 +35,8 @@ pub enum RenderInfo {
 	NumPages(usize),
 	Page(PageInfo),
 	SearchResults { page_num: usize, num_results: usize },
-	Reloaded
+	Reloaded,
+	LinkToOpen(String)
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -64,7 +66,7 @@ pub struct ImageData {
 struct PrevRender {
 	successful: bool,
 	num_search_found: Option<usize>,
-	highlighted_link: Option<usize>
+	highlighted_link: Option<(usize, String)>
 }
 
 #[derive(Clone)]
@@ -285,6 +287,12 @@ pub fn start_rendering(
 							link_highlight_change = Some(change);
 							continue 'render_pages;
 						}
+						RenderNotif::OpenLink => {
+							if let Some((_, str)) = &rendered[start_point].highlighted_link {
+								sender.send(Ok(RenderInfo::LinkToOpen(str.to_owned())))?;
+							}
+							continue 'render_pages;
+						},
 					}
 				}};
 			}
@@ -372,7 +380,11 @@ pub fn start_rendering(
 
 						log::debug!("got pixmap for page {page_num} with WxH {w}x{h}");
 
-						rendered.highlighted_link = ctx.link_infos.iter().position(|link| link.is_selected);
+						rendered.highlighted_link = ctx.link_infos
+							.iter()
+							.enumerate()
+							.find(|(_, link)| link.is_selected)
+							.map(|(idx, link)| (idx, link.uri.to_owned()));
 						rendered.num_search_found = Some(ctx.result_rects.len());
 						rendered.successful = true;
 
@@ -609,7 +621,7 @@ fn render_single_page_to_ctx(
 			}
 			acc
 		});
-	let highlighted_link = match (link_highlight_change, prev_render.highlighted_link) {
+	let highlighted_link = match (link_highlight_change, prev_render.highlighted_link.as_ref().map(|(i, _)| i.clone())) {
 		(None, prev) => prev,
 		(Some(LinkHighlightChange::Remove), _) => None,
 		(Some(LinkHighlightChange::Next), Some(prev)) => Some((prev + 1) % links_grouped.len()),

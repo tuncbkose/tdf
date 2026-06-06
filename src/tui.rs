@@ -907,6 +907,9 @@ impl Tui {
 						std::mem::swap(&mut self.bottom_msg, &mut default);
 						let BottomMessage::Input(ref cmd) = default else {
 							std::mem::swap(&mut self.bottom_msg, &mut default);
+							if self.has_link_highlighted {
+								return Some(InputAction::OpenLink);
+							}
 							return None;
 						};
 
@@ -1188,6 +1191,7 @@ pub enum InputAction {
 	Fullscreen,
 	SwitchRenderZoom(crate::FitOrFill),
 	HighlightLink(LinkHighlightChange),
+	OpenLink,
 }
 
 #[derive(Copy, Clone)]
