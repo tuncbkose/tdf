@@ -57,7 +57,8 @@ impl ConvertedImage {
 pub struct ConvertedPage {
 	pub page: ConvertedImage,
 	pub num: usize,
-	pub num_results: usize
+	pub num_results: usize,
+	pub has_links: bool
 }
 
 pub enum ConverterMsg {
@@ -77,8 +78,8 @@ impl RectangleFilter {
 
 	#[inline]
 	fn outline(x: u32, y: u32, quad: &HighlightRect) -> bool {
-		let within_x = (quad.ul_x <= x && x <= quad.lr_x);
-		let within_y = (quad.ul_y <= y && y <= quad.lr_y) ;
+		let within_x = quad.ul_x <= x && x <= quad.lr_x;
+		let within_y = quad.ul_y <= y && y <= quad.lr_y;
 
 		(y < quad.ul_y && quad.ul_y - RectangleFilter::BW < y) && within_x 		  // top
 			|| (y > quad.lr_y && quad.lr_y + RectangleFilter::BW > y) && within_x // bottom
@@ -153,15 +154,17 @@ pub async fn run_conversion_loop(
 				.for_each(|(_, _, px)| px.0[2] = px.0[2].saturating_sub(u8::MAX / 2));
 		}
 
-		for LinkInfo { rect, is_selected, .. } in &*page_info.link_infos {
+		for LinkInfo { rects, is_selected, .. } in &*page_info.link_infos {
 			let filter = match is_selected {
 				true => RectangleFilter::filled,
 				false => RectangleFilter::outline
 			};
-			dyn_img
-				.par_enumerate_pixels_mut()
-				.filter(|(x, y, _)| filter(*x, *y, rect))
-				.for_each(|(_, _, px)| px.0[0] = px.0[0].saturating_sub(u8::MAX / 2));
+			for rect in rects {
+				dyn_img
+					.par_enumerate_pixels_mut()
+					.filter(|(x, y, _)| filter(*x, *y, rect))
+					.for_each(|(_, _, px)| px.0[0] = px.0[0].saturating_sub(u8::MAX / 2));
+			}
 		}
 
 
@@ -226,7 +229,8 @@ pub async fn run_conversion_loop(
 		Ok(Some(ConvertedPage {
 			page: txt_img,
 			num: page_info.page_num,
-			num_results: page_info.result_rects.len()
+			num_results: page_info.result_rects.len(),
+			has_links: page_info.link_infos.len() > 0
 		}))
 	}
 

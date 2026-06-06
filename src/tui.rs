@@ -1,7 +1,7 @@
 use std::{borrow::Cow, io::stdout, num::NonZeroUsize};
 
 use crossterm::{
-	event::{Event, KeyCode, KeyModifiers, MouseEventKind, MouseButton},
+	event::{Event, KeyCode, KeyModifiers, MouseEventKind},
 	execute,
 	terminal::{
 		BeginSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
@@ -22,6 +22,7 @@ use ratatui_image::{FontSize, Image};
 
 use crate::{
 	FitOrFill,
+	LinkHighlightChange,
 	converter::{ConvertedImage, MaybeTransferred},
 	kitty::{KittyDisplay, KittyReadyToDisplay},
 	renderer::{RenderError, fill_default},
@@ -165,7 +166,7 @@ impl Direction {
 	}
 }
 
-// This seems like a kinda weird struct because it holds two optionals but any representation
+// This seems like a kinda weird struct because it holds three optionals but any representation
 // within it is valid; I think it's the best way to represent it
 #[derive(Default)]
 pub struct RenderedInfo {
@@ -176,8 +177,7 @@ pub struct RenderedInfo {
 	// Also this isn't the most efficient representation of this value, but it's accurate, so like
 	// whatever I guess
 	num_results: Option<usize>,
-	curr_link: Option<usize>,
-	num_links: Option<usize>
+	has_links: Option<bool>
 }
 
 #[derive(PartialEq)]
@@ -601,7 +601,13 @@ impl Tui {
 		self.page = self.page.min(n_pages - 1);
 	}
 
-	pub fn page_ready(&mut self, img: ConvertedImage, page_num: usize, num_results: usize) {
+	pub fn page_ready(
+		&mut self,
+		img: ConvertedImage,
+		page_num: usize,
+		num_results: usize,
+		has_links: bool,
+	) {
 		// If this new image woulda fit within the available space on the last render AND it's
 		// within the range where it might've been rendered with the last shown pages, then reset
 		// the last rect marker so that all images are forced to redraw on next render and this one
@@ -624,8 +630,7 @@ impl Tui {
 		self.rendered[page_num] = RenderedInfo {
 			img: Some(img),
 			num_results: Some(num_results),
-			curr_link: None,
-			num_links: None, // todo fix
+			has_links: Some(has_links)
 		};
 	}
 
@@ -725,10 +730,12 @@ impl Tui {
 	}
 
 	pub fn handle_event(&mut self, ev: &Event) -> Option<InputAction> {
-		fn jump_to_page(page: &mut usize, rect: &mut Rect, new_page: usize) -> InputAction {
+		fn jump_to_page(page: &mut usize, rect: &mut Rect, has_link_highlighted: &mut bool, new_page: usize) -> InputAction {
 			*page = new_page;
 			// Make sure we re-render
 			*rect = Rect::default();
+			// Reset highlight state
+			*has_link_highlighted = false;
 			InputAction::JumpingToPage(new_page)
 		}
 
@@ -794,7 +801,7 @@ impl Tui {
 									.then_some(self.page + 1 + idx)
 							})
 							.map(|next_page| {
-								jump_to_page(&mut self.page, &mut self.last_render.rect, next_page)
+								jump_to_page(&mut self.page, &mut self.last_render.rect, &mut self.has_link_highlighted, next_page)
 							}),
 						'N' if self.page > 0 => self.rendered[..(self.page)]
 							.iter()
@@ -806,7 +813,7 @@ impl Tui {
 									.then_some(self.page - (idx + 1))
 							})
 							.map(|prev_page| {
-								jump_to_page(&mut self.page, &mut self.last_render.rect, prev_page)
+								jump_to_page(&mut self.page, &mut self.last_render.rect, &mut self.has_link_highlighted, prev_page)
 							}),
 						'z' if key.modifiers.contains(KeyModifiers::CONTROL) => {
 							// [todo] better error handling here?
@@ -879,20 +886,15 @@ impl Tui {
 					KeyCode::Left => self.change_page(PageChange::Prev, ChangeAmount::Single),
 					KeyCode::Up | KeyCode::PageUp =>
 						self.change_page(PageChange::Prev, ChangeAmount::WholeScreen),
-					KeyCode::Tab => {
-						if key.modifiers.contains(KeyModifiers::SHIFT) {
-							todo!() // go to prev link (in page)
-						} else {
-							todo!() // go to next link (in page)
-						}
-					},
-					KeyCode::Esc => match (self.showing_help_msg, self.has_link_highlighted, &self.bottom_msg) {
+					KeyCode::Tab => self.highlight_link(LinkHighlightChange::Next),
+					KeyCode::BackTab => self.highlight_link(LinkHighlightChange::Previous),
+					KeyCode::Esc => match (
+						self.showing_help_msg,
+						self.has_link_highlighted,
+						&self.bottom_msg
+					) {
 						(false, false, BottomMessage::Help) => Some(InputAction::QuitApp),
-						(false, true, _) => {
-							// Remove the highlighted link
-							todo!();
-							Some(InputAction::Redraw)
-						},
+						(false, true, _) => self.highlight_link(LinkHighlightChange::Remove),
 						_ => {
 							// When we hit escape, we just want to pop off the current message and
 							// show the underlying one.
@@ -988,10 +990,6 @@ impl Tui {
 					MouseEventKind::ScrollDown => handle_scroll(Direction::Down),
 					MouseEventKind::ScrollLeft => handle_scroll(Direction::Left),
 					MouseEventKind::ScrollUp => handle_scroll(Direction::Up),
-					MouseEventKind::Down(button) if button == MouseButton::Left => {
-						self.show_error(RenderError::Converting(format!("{:?}", mouse)));
-						Some(InputAction::Redraw)
-					},
 					_ => None
 				}
 			}
@@ -1022,6 +1020,8 @@ impl Tui {
 		if page != self.page {
 			// mark that we need to re-render the images
 			self.last_render.rect = Rect::default();
+			// reset highlight state
+			self.has_link_highlighted = false;
 			self.page = page;
 		}
 	}
@@ -1111,6 +1111,32 @@ impl Tui {
 			block_inner.y += u16::try_from(section_lines).unwrap();
 		}
 	}
+
+	// This function intercepts the forwarding of the link highlight change to the renderer,
+	// so that Tui can know whether the link highlighting can be dismissed
+	fn highlight_link(&mut self, which: LinkHighlightChange) -> Option<InputAction> {
+		let rendered = &mut self.rendered[self.page];
+		let Some(has_links) = rendered.has_links else {
+			return None;
+		};
+		if !has_links {
+			return None;
+		}
+
+		// One could check the current self.has_link_highlighted to determine whether it should be set again
+		// and whether Remove needs to return HighlightLink(Remove) or None.
+		// Not sure if it matters.
+		match which {
+			change @ (LinkHighlightChange::Next | LinkHighlightChange::Previous) => {
+				self.has_link_highlighted = true;
+				Some(InputAction::HighlightLink(change))
+			}
+			LinkHighlightChange::Remove => {
+				self.has_link_highlighted = false;
+				Some(InputAction::HighlightLink(LinkHighlightChange::Remove))
+			}
+		}
+	}
 }
 
 static HELP_PAGE: &str = "\
@@ -1160,7 +1186,8 @@ pub enum InputAction {
 	Invert,
 	Rotate,
 	Fullscreen,
-	SwitchRenderZoom(crate::FitOrFill)
+	SwitchRenderZoom(crate::FitOrFill),
+	HighlightLink(LinkHighlightChange),
 }
 
 #[derive(Copy, Clone)]
